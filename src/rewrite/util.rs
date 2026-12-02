@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use sqlparser::ast::{BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, Query, TableAlias, TableFactor};
 
 // ── Table / column name helpers ───────────────────────────────────────────────
@@ -194,4 +196,76 @@ pub fn rewrite_col_refs(expr: &Expr, old_ref: &str, new_table: &ObjectName) -> E
         Expr::Nested(inner) => Expr::Nested(Box::new(rewrite_col_refs(inner, old_ref, new_table))),
         other => other.clone(),
     }
+}
+
+/// Fallible, column-resolving variant of [`rewrite_col_refs`].
+///
+/// Replaces every `old_ref.x` with `new_table.<cols[x]>`, where `cols` maps a
+/// lowercase column alias to the real column name. The replacement column keeps
+/// the quote style of the original reference. References qualified by another
+/// table are kept unchanged.
+///
+/// Conservative by design, returns `None` when:
+/// - an `old_ref.x` reference has no entry in `cols`;
+/// - an unqualified column reference is found (its side would be ambiguous);
+/// - an expression shape outside the handled set is found.
+pub fn try_rewrite_col_refs(
+    expr: &Expr,
+    old_ref: &str,
+    new_table: &ObjectName,
+    cols: &HashMap<String, Ident>,
+) -> Option<Expr> {
+    let rec = |e: &Expr| try_rewrite_col_refs(e, old_ref, new_table, cols).map(Box::new);
+    Some(match expr {
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            let tbl = &parts[parts.len() - 2];
+            let col = parts.last()?;
+            if !ident_matches(tbl, old_ref) {
+                return Some(expr.clone());
+            }
+            let real = cols.get(&col.value.to_lowercase())?;
+            qualified_col_expr(new_table, &Ident { value: real.value.clone(), ..col.clone() })
+        }
+        Expr::Value(_) => expr.clone(),
+        Expr::BinaryOp { left, op, right } => {
+            Expr::BinaryOp { left: rec(left)?, op: op.clone(), right: rec(right)? }
+        }
+        Expr::UnaryOp { op, expr: e } => Expr::UnaryOp { op: *op, expr: rec(e)? },
+        Expr::Nested(e) => Expr::Nested(rec(e)?),
+        Expr::IsNull(e) => Expr::IsNull(rec(e)?),
+        Expr::IsNotNull(e) => Expr::IsNotNull(rec(e)?),
+        Expr::Function(f) => {
+            use sqlparser::ast::{Function, FunctionArgumentList};
+            let FunctionArguments::List(list) = &f.args else { return None };
+            let args = list
+                .args
+                .iter()
+                .map(|a| match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
+                        Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(*rec(e)?)))
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Expr::Function(Function {
+                args: FunctionArguments::List(FunctionArgumentList { args, ..list.clone() }),
+                ..f.clone()
+            })
+        }
+        Expr::Like { expr: e, pattern, negated, escape_char, any } => Expr::Like {
+            expr: rec(e)?,
+            pattern: rec(pattern)?,
+            negated: *negated,
+            escape_char: escape_char.clone(),
+            any: *any,
+        },
+        Expr::ILike { expr: e, pattern, negated, escape_char, any } => Expr::ILike {
+            expr: rec(e)?,
+            pattern: rec(pattern)?,
+            negated: *negated,
+            escape_char: escape_char.clone(),
+            any: *any,
+        },
+        _ => return None,
+    })
 }

@@ -31,6 +31,29 @@
 //! GROUP BY <dim_table>.<id>, <dim_table>.<name>
 //! [ORDER BY / LIMIT — preserved]
 //! ```
+//!
+//! ## Mirrored pattern
+//!
+//! Newer Metabase versions put the fact table in FROM and join the dimension
+//! as a passthrough subquery:
+//!
+//! ```sql
+//! SELECT  <fact>.<fk>        AS <id_alias>,
+//!         <dim_alias>.<name> AS <name_alias>
+//! FROM    <fact_table>
+//! [LEFT|INNER] JOIN (SELECT <dim_table>.<col> [AS <col_alias>], ... FROM <dim_table>) AS <dim_alias>
+//!   ON  <fact>.<fk> = <dim_alias>.<pk_alias>
+//! WHERE ...
+//! ```
+//!
+//! When the original pattern does not match, the query is normalized to the
+//! original orientation (dim table in FROM, fact table joined, every
+//! `<dim_alias>.<col_alias>` resolved to `<dim_table>.<col>`) and matched again,
+//! so the same conditions and the same output apply. Normalization bails on
+//! unqualified column references, unknown dim aliases, computed dim columns and
+//! fact/dim tables sharing the same name.
+
+use std::collections::HashMap;
 
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
@@ -68,8 +91,159 @@ impl RewriteRule for MetabaseDimSearchRule {
             SetExpr::Select(s) => s.as_ref(),
             _ => return None,
         };
+        if let Some(m) = extract_match(select, &self.fk_map) {
+            return Some(Statement::Query(Box::new(build_query(&m, query))));
+        }
+
+        // Mirrored shape: normalize to the original orientation, then match again.
+        let normalized = normalize_mirrored(query)?;
+        let SetExpr::Select(select) = normalized.body.as_ref() else { return None };
         let m = extract_match(select, &self.fk_map)?;
-        Some(Statement::Query(Box::new(build_query(&m, query))))
+        Some(Statement::Query(Box::new(build_query(&m, &normalized))))
+    }
+}
+
+// ── Mirrored shape normalization ──────────────────────────────────────────────
+
+/// Turn the mirrored shape (fact table in FROM, dim passthrough subquery joined)
+/// into the equivalent original orientation: dim table in FROM, fact table
+/// joined, and every `<dim_alias>.<col_alias>` resolved to `db.dim_table.real_col`
+/// in the projection, ON clause, WHERE and ORDER BY.
+///
+/// Returns `None` on any unexpected shape, including unqualified column refs
+/// (whose side would be ambiguous) and dim aliases the subquery does not expose.
+fn normalize_mirrored(query: &Query) -> Option<Query> {
+    let SetExpr::Select(select) = query.body.as_ref() else { return None };
+    if select.having.is_some() || select.prewhere.is_some() {
+        return None;
+    }
+    let [from] = select.from.as_slice() else { return None };
+    let [join] = from.joins.as_slice() else { return None };
+    let (_, fact_ref) = util::table_name_and_ref(&from.relation)?;
+
+    let TableFactor::Derived {
+        subquery,
+        alias: Some(TableAlias { name: dim_alias, columns, .. }),
+        ..
+    } = &join.relation
+    else {
+        return None;
+    };
+    if !columns.is_empty() {
+        return None;
+    }
+    let (dim_table, cols) = dim_subquery_columns(subquery)?;
+    let dim_ref = &dim_table.0.last()?.as_ident()?.value;
+    if dim_ref.eq_ignore_ascii_case(&fact_ref) {
+        return None;
+    }
+
+    let rw = |e: &Expr| util::try_rewrite_col_refs(e, &dim_alias.value, &dim_table, &cols);
+
+    let join_operator = match &join.join_operator {
+        JoinOperator::Inner(JoinConstraint::On(e)) => {
+            JoinOperator::Inner(JoinConstraint::On(rw(e)?))
+        }
+        JoinOperator::Left(JoinConstraint::On(e)) => JoinOperator::Left(JoinConstraint::On(rw(e)?)),
+        JoinOperator::LeftOuter(JoinConstraint::On(e)) => {
+            JoinOperator::LeftOuter(JoinConstraint::On(rw(e)?))
+        }
+        _ => return None,
+    };
+
+    let projection = select
+        .projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::ExprWithAlias { expr, alias } => {
+                Some(SelectItem::ExprWithAlias { expr: rw(expr)?, alias: alias.clone() })
+            }
+            SelectItem::UnnamedExpr(expr) => Some(SelectItem::UnnamedExpr(rw(expr)?)),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    let selection = match &select.selection {
+        Some(e) => Some(rw(e)?),
+        None => None,
+    };
+
+    let order_by = match &query.order_by {
+        Some(ob) => {
+            let OrderByKind::Expressions(exprs) = &ob.kind else { return None };
+            let exprs = exprs
+                .iter()
+                .map(|o| Some(OrderByExpr { expr: rw(&o.expr)?, ..o.clone() }))
+                .collect::<Option<Vec<_>>>()?;
+            Some(OrderBy {
+                kind: OrderByKind::Expressions(exprs),
+                interpolate: ob.interpolate.clone(),
+            })
+        }
+        None => None,
+    };
+
+    let from = TableWithJoins {
+        relation: plain_table(dim_table),
+        joins: vec![Join { relation: from.relation.clone(), join_operator, ..join.clone() }],
+    };
+    let select = Select { from: vec![from], projection, selection, ..select.as_ref().clone() };
+    Some(Query { body: Box::new(SetExpr::Select(Box::new(select))), order_by, ..query.clone() })
+}
+
+/// For a passthrough subquery over a single plain table, returns the table
+/// name and a map from lowercase output column name (alias, or the column
+/// itself when unaliased) to the real column. Any computed column, join,
+/// wildcard or duplicate output name returns `None`.
+fn dim_subquery_columns(sub: &Query) -> Option<(ObjectName, HashMap<String, Ident>)> {
+    util::passthrough_subquery(sub)?;
+    let SetExpr::Select(s) = sub.body.as_ref() else { return None };
+    // Anything that filters, samples or redirects the dim rows would be lost
+    // once the subquery is replaced by the plain table.
+    if s.prewhere.is_some()
+        || s.top.is_some()
+        || s.qualify.is_some()
+        || !s.lateral_views.is_empty()
+        || sub.settings.is_some()
+    {
+        return None;
+    }
+    let [from] = s.from.as_slice() else { return None };
+    if !from.joins.is_empty() {
+        return None;
+    }
+    let TableFactor::Table { args: None, sample: None, .. } = &from.relation else {
+        return None;
+    };
+    let (table, table_ref) = util::table_name_and_ref(&from.relation)?;
+
+    let mut cols = HashMap::new();
+    for item in &s.projection {
+        let (expr, alias) = item_col(item)?;
+        let (t, c) = util::qualified_col(expr)?;
+        if !util::ident_matches(&t, &table_ref) {
+            return None;
+        }
+        let key = alias.as_ref().unwrap_or(&c).value.to_lowercase();
+        if cols.insert(key, c).is_some() {
+            return None;
+        }
+    }
+    Some((table, cols))
+}
+
+fn plain_table(name: ObjectName) -> TableFactor {
+    TableFactor::Table {
+        name,
+        alias: None,
+        args: None,
+        with_hints: vec![],
+        version: None,
+        partitions: vec![],
+        with_ordinality: false,
+        index_hints: vec![],
+        json_path: None,
+        sample: None,
     }
 }
 
@@ -382,7 +556,9 @@ fn refs_table(expr: &Expr, tref: &str) -> bool {
                 false
             }
         }
-        Expr::Like { expr: e, .. } | Expr::ILike { expr: e, .. } => refs_table(e, tref),
+        Expr::Like { expr: e, pattern, .. } | Expr::ILike { expr: e, pattern, .. } => {
+            refs_table(e, tref) || refs_table(pattern, tref)
+        }
         _ => false,
     }
 }
@@ -429,21 +605,7 @@ fn build_query(m: &Match, original: &Query) -> Query {
         None => SelectItem::UnnamedExpr(expr),
     };
 
-    let from = TableWithJoins {
-        relation: TableFactor::Table {
-            name: m.dim_table.clone(),
-            alias: None,
-            args: None,
-            with_hints: vec![],
-            version: None,
-            partitions: vec![],
-            with_ordinality: false,
-            index_hints: vec![],
-            json_path: None,
-            sample: None,
-        },
-        joins: vec![],
-    };
+    let from = TableWithJoins { relation: plain_table(m.dim_table.clone()), joins: vec![] };
 
     let selection = m
         .dim_predicates
