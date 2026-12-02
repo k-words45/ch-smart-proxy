@@ -335,7 +335,9 @@ fn rewrite_on_to_tmp(expr: &Expr, fact_ref: &str, fk_alias: &Ident, tmp_ident: &
             op: op.clone(),
             right: Box::new(rewrite_on_to_tmp(right, fact_ref, fk_alias, tmp_ident)),
         },
-        Expr::Nested(e) => Expr::Nested(Box::new(rewrite_on_to_tmp(e, fact_ref, fk_alias, tmp_ident))),
+        Expr::Nested(e) => {
+            Expr::Nested(Box::new(rewrite_on_to_tmp(e, fact_ref, fk_alias, tmp_ident)))
+        }
         other => other.clone(),
     }
 }
@@ -375,7 +377,8 @@ fn build_query(m: Match) -> Query {
                 })
             });
             agg_aliases.push(agg_alias.clone());
-            inner_proj.push(SelectItem::ExprWithAlias { expr: expr.as_ref().clone(), alias: agg_alias });
+            inner_proj
+                .push(SelectItem::ExprWithAlias { expr: expr.as_ref().clone(), alias: agg_alias });
         }
     }
 
@@ -452,7 +455,8 @@ fn build_query(m: Match) -> Query {
     let mut agg_idx = 0usize;
 
     // Create dim_ref identifier with backtick quote style
-    let dim_ref_ident = Ident { value: m.dim_ref.clone(), quote_style: Some('`'), span: Span::empty() };
+    let dim_ref_ident =
+        Ident { value: m.dim_ref.clone(), quote_style: Some('`'), span: Span::empty() };
 
     for p in &m.projections {
         match p {

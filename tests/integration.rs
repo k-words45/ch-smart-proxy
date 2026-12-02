@@ -1,7 +1,10 @@
+use ch_smart_proxy::rewrite::ForeignKeyMap;
 use ch_smart_proxy::rewrite::maybe_rewrite;
 use ch_smart_proxy::rewrite::rules::{MetabaseDimHydrateRule, MetabaseDimSearchRule};
-use ch_smart_proxy::rewrite::ForeignKeyMap;
-use figment::{Figment, providers::{Format, Yaml}};
+use figment::{
+    Figment,
+    providers::{Format, Yaml},
+};
 use rstest::rstest;
 use serde::Deserialize;
 use sqlparser::{dialect::ClickHouseDialect, parser::Parser};

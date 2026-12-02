@@ -349,8 +349,10 @@ mod tests {
 
     #[test]
     fn first_matching_rule_wins() {
-        let rules: Vec<Box<dyn RewriteRule>> =
-            vec![Box::new(MetabaseDimSearchRule::default()), Box::new(MetabaseDimSearchRule::default())];
+        let rules: Vec<Box<dyn RewriteRule>> = vec![
+            Box::new(MetabaseDimSearchRule::default()),
+            Box::new(MetabaseDimSearchRule::default()),
+        ];
         let sql = r#"
             SELECT d.id AS id, d.name AS name FROM dim d
             LEFT JOIN fact f ON d.id = f.dim_id

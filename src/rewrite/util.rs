@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use sqlparser::ast::{BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, Query, TableAlias, TableFactor};
+use sqlparser::ast::{
+    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName,
+    Query, TableAlias, TableFactor,
+};
 
 // ── Table / column name helpers ───────────────────────────────────────────────
 
