@@ -360,4 +360,142 @@ mod tests {
         let (result, _rule) = maybe_rewrite(sql, &rules);
         assert!(!result.to_uppercase().contains("JOIN"));
     }
+
+    // ── Mirrored Metabase shape (fact in FROM, dim subquery joined) ───────────
+
+    const MIRRORED_PROJECTION: &str = "`kwords`.`events_v1`.`content_company_id` AS `content_company_id`, \
+         `table_26`.`name` AS `table_26__name`";
+    const MIRRORED_DIM_SUBQUERY: &str = "SELECT `kwords`.`companies`.`name` AS `name`, \
+         `kwords`.`companies`.`id` AS `id` FROM `kwords`.`companies`";
+    const MIRRORED_SEARCH: &str = "`positionCaseInsensitiveUTF8`(`table_26`.`name`, 'rew') > 0";
+
+    fn mirrored_sql(projection: &str, fact: &str, dim_subquery: &str, predicates: &str) -> String {
+        format!(
+            "SELECT {projection} FROM {fact} \
+             LEFT JOIN ({dim_subquery}) AS `table_26` \
+             ON {fact}.`content_company_id` = `table_26`.`id` \
+             WHERE {predicates} \
+             ORDER BY `table_26`.`name` ASC LIMIT 1000"
+        )
+    }
+
+    fn mirrored_default(predicates: &str) -> String {
+        mirrored_sql(MIRRORED_PROJECTION, "`kwords`.`events_v1`", MIRRORED_DIM_SUBQUERY, predicates)
+    }
+
+    #[test]
+    fn mirrored_metabase_search_is_rewritten() {
+        let r = assert_rewritten(&mirrored_default(MIRRORED_SEARCH));
+        assert!(r.contains("`kwords`.`companies`.`id` AS `content_company_id`"), "{r}");
+        assert!(r.contains("`kwords`.`companies`.`name` AS `table_26__name`"), "{r}");
+        assert!(!r.contains("events_v1"), "{r}");
+        assert!(!r.contains("`table_26`."), "{r}");
+    }
+
+    #[test]
+    fn mirrored_projection_reverse_order_and_dim_pk() {
+        let sql = mirrored_sql(
+            "`table_26`.`name` AS `n`, `table_26`.`id` AS `i`",
+            "`kwords`.`events_v1`",
+            MIRRORED_DIM_SUBQUERY,
+            MIRRORED_SEARCH,
+        );
+        let r = assert_rewritten(&sql);
+        assert!(r.contains("`kwords`.`companies`.`id` AS `i`"), "{r}");
+        assert!(r.contains("`kwords`.`companies`.`name` AS `n`"), "{r}");
+    }
+
+    #[test]
+    fn mirrored_renamed_dim_column_is_resolved() {
+        let sql = "SELECT `t`.`key` AS `id_out`, `t`.`label` AS `name_out` \
+             FROM `kwords`.`events_v1` \
+             LEFT JOIN (SELECT `kwords`.`companies`.`name` AS `label`, \
+                        `kwords`.`companies`.`id` AS `key` FROM `kwords`.`companies`) AS `t` \
+             ON `kwords`.`events_v1`.`content_company_id` = `t`.`key` \
+             WHERE `positionCaseInsensitiveUTF8`(`t`.`label`, 'rew') > 0 \
+             ORDER BY `t`.`label` ASC LIMIT 1000";
+        let r = assert_rewritten(sql);
+        assert!(r.contains("`kwords`.`companies`.`name` AS `name_out`"), "{r}");
+        assert!(r.contains("`kwords`.`companies`.`id` AS `id_out`"), "{r}");
+        assert!(!r.contains("`label`"), "{r}");
+        assert!(!r.contains("`t`."), "{r}");
+    }
+
+    #[test]
+    fn mirrored_unknown_dim_alias_is_not_rewritten() {
+        assert_not_rewritten(&mirrored_default(&format!(
+            "{MIRRORED_SEARCH} AND `table_26`.`foo` = 'x'"
+        )));
+    }
+
+    #[test]
+    fn mirrored_computed_dim_column_is_not_rewritten() {
+        let computed = "SELECT lower(`kwords`.`companies`.`name`) AS `name`, \
+             `kwords`.`companies`.`id` AS `id` FROM `kwords`.`companies`";
+        assert_not_rewritten(&mirrored_sql(
+            MIRRORED_PROJECTION,
+            "`kwords`.`events_v1`",
+            computed,
+            MIRRORED_SEARCH,
+        ));
+
+        let filtered = format!("{MIRRORED_DIM_SUBQUERY} WHERE `kwords`.`companies`.`id` != ''");
+        assert_not_rewritten(&mirrored_sql(
+            MIRRORED_PROJECTION,
+            "`kwords`.`events_v1`",
+            &filtered,
+            MIRRORED_SEARCH,
+        ));
+    }
+
+    #[test]
+    fn mirrored_dim_subquery_with_prewhere_or_sample_is_not_rewritten() {
+        for sub in [
+            format!("{MIRRORED_DIM_SUBQUERY} PREWHERE `kwords`.`companies`.`deleted` = 0"),
+            "SELECT `kwords`.`companies`.`name` AS `name`, `kwords`.`companies`.`id` AS `id` \
+             FROM `kwords`.`companies` SAMPLE 0.1"
+                .to_string(),
+            "SELECT `companies`.`name` AS `name`, `companies`.`id` AS `id` \
+             FROM remote('h', kwords, companies) AS `companies`"
+                .to_string(),
+        ] {
+            assert_not_rewritten(&mirrored_sql(
+                MIRRORED_PROJECTION,
+                "`kwords`.`events_v1`",
+                &sub,
+                MIRRORED_SEARCH,
+            ));
+        }
+    }
+
+    #[test]
+    fn mirrored_cross_side_like_predicate_is_not_rewritten() {
+        assert_not_rewritten(&mirrored_default(&format!(
+            "{MIRRORED_SEARCH} AND `kwords`.`events_v1`.`title` LIKE `table_26`.`name`"
+        )));
+    }
+
+    #[test]
+    fn mirrored_cross_side_predicate_is_not_rewritten() {
+        assert_not_rewritten(&mirrored_default(&format!(
+            "{MIRRORED_SEARCH} AND `kwords`.`events_v1`.`content_site_id` = `table_26`.`id`"
+        )));
+    }
+
+    #[test]
+    fn mirrored_unqualified_column_is_not_rewritten() {
+        assert_not_rewritten(&mirrored_default(&format!("{MIRRORED_SEARCH} AND `name` = 'x'")));
+    }
+
+    #[test]
+    fn mirrored_same_table_name_is_not_rewritten() {
+        let projection = "`other`.`companies`.`content_company_id` AS `content_company_id`, \
+             `table_26`.`name` AS `table_26__name`";
+        assert_not_rewritten(&mirrored_sql(
+            projection,
+            "`other`.`companies`",
+            MIRRORED_DIM_SUBQUERY,
+            MIRRORED_SEARCH,
+        ));
+    }
 }
